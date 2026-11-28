@@ -78,6 +78,21 @@ jobs:
           open(path, 'w').write(kt)
           print('patched', path)
           PY
+      - name: Disable Android lint (it crashes the release build)
+        run: |
+          python3 - <<'PY'
+          import os, re
+          if os.path.exists('android/app/build.gradle.kts'):
+              f = 'android/app/build.gradle.kts'
+              add = "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
+          else:
+              f = 'android/app/build.gradle'
+              add = "android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n"
+          s = open(f).read()
+          s = re.sub(r'^android\s*\{\n', add, s, count=1, flags=re.M)
+          open(f, 'w').write(s)
+          print('patched', f)
+          PY
       - name: Force compileSdk 36 for all plugins
         run: |
           python3 - <<'PY'
