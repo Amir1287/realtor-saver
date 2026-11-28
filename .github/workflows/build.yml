@@ -20,6 +20,64 @@ jobs:
         run: |
           F=android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n    <application#' $F
+      - name: Enable receiving shared links
+        run: |
+          python3 - <<'PY'
+          import glob, re
+          # 1) intent-filter so the app appears in the Share menu
+          mf = 'android/app/src/main/AndroidManifest.xml'
+          m = open(mf).read()
+          flt = '<intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="text/plain"/></intent-filter>'
+          if 'android.intent.action.SEND' not in m:
+              m = m.replace('</activity>', flt + '</activity>', 1)
+          open(mf, 'w').write(m)
+          # 2) MainActivity that passes the shared text to Flutter
+          path = glob.glob('android/app/src/main/**/MainActivity.kt', recursive=True)[0]
+          pkg = re.search(r'^package .*$', open(path).read(), re.M).group(0)
+          kt = pkg + """
+
+          import android.content.Intent
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private var channel: MethodChannel? = null
+              private var pending: String? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "realtor/share")
+                  channel!!.setMethodCallHandler { call, result ->
+                      if (call.method == "getInitial") {
+                          result.success(pending)
+                          pending = null
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+                  handleShare(intent, false)
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleShare(intent, true)
+              }
+
+              private fun handleShare(i: Intent?, live: Boolean) {
+                  if (i != null && i.action == Intent.ACTION_SEND && i.type == "text/plain") {
+                      val t = i.getStringExtra(Intent.EXTRA_TEXT)
+                      if (t != null) {
+                          if (live) channel?.invokeMethod("shared", t) else pending = t
+                      }
+                  }
+              }
+          }
+          """
+          open(path, 'w').write(kt)
+          print('patched', path)
+          PY
       - name: Force compileSdk 36 for all plugins
         run: |
           python3 - <<'PY'
