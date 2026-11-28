@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:excel/excel.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
@@ -50,9 +51,12 @@ const _js = r'''
     var n=t('.realtorCardPhone',f);
     if(n)add('Fax: '+n);
   });
+  var phones=[];
   [].forEach.call(card.querySelectorAll('a[href^="tel:"]'),function(a){
-    add(a.getAttribute('href').replace('tel:',''));
+    var v=a.getAttribute('href').replace('tel:','').trim();
+    if(v&&phones.indexOf(v)<0)phones.push(v);
   });
+  if(phones.length)lines.push(phones.join(' | '));
   return JSON.stringify({blocked:false,hasCard:true,name:name,bio:lines.join('\n').trim(),photo:photo});
 })()
 ''';
@@ -84,8 +88,29 @@ class _HomeState extends State<Home> {
       ..addJavaScriptChannel('ImgChannel', onMessageReceived: (m) {
         if (!(_imgWait?.isCompleted ?? true)) _imgWait!.complete(m.message);
       });
-    _loadHistory();
-    _loadSettings();
+    _ch.setMethodCallHandler((c) async {
+      if (c.method == 'shared') _onShared(c.arguments as String);
+    });
+    () async {
+      await _loadHistory();
+      await _loadSettings();
+      try {
+        final t = await _ch.invokeMethod<String>('getInitial');
+        if (t != null) _onShared(t);
+      } catch (_) {}
+    }();
+  }
+
+  static const _ch = MethodChannel('realtor/share');
+
+  void _onShared(String t) {
+    if (!mounted) return;
+    setState(() => ctrl.text = t);
+    if (busy) {
+      setState(() => status = 'در حال پردازش لینک قبلی... لینک جدید تو کادر گذاشته شد.');
+      return;
+    }
+    if (RegExp(r'https?://\S+').hasMatch(t)) process();
   }
 
   Future<File> _file(String n) async =>
@@ -124,7 +149,14 @@ class _HomeState extends State<Home> {
   String _idOf(String url) =>
       RegExp(r'/agent/(\d+)').firstMatch(url)?.group(1) ?? url.split('?').first;
 
-  String _safe(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|\n\r]'), ' ').trim();
+  String _safe(String s) {
+    final r = s
+        .replaceAll(RegExp(r'[\\/:*?"<>|\n\r]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(RegExp(r'[. ]+$'), '')
+        .trim();
+    return r.isEmpty ? 'Unknown' : r;
+  }
 
   Future<Map<String, dynamic>?> _extract() async {
     try {
@@ -137,19 +169,50 @@ class _HomeState extends State<Home> {
     }
   }
 
-  // Folder: <name>/ with "<name> text.txt" and photo
+  String lastError = '';
+  String lastDir = '';
+
+  Future<String> _baseDir() async {
+    if (savePath != null) return savePath!;
+    final ext = await getExternalStorageDirectory();
+    return (ext ?? await getApplicationDocumentsDirectory()).path;
+  }
+
+  Future<Directory> _dirFor(Map<String, dynamic> e) async =>
+      Directory('${await _baseDir()}/${_safe(e['name'].toString())}');
+
+  Future<File?> _findPhoto(Directory d) async {
+    for (final x in ['jpg', 'jpeg', 'png', 'webp']) {
+      final f = File('${d.path}/photo.$x');
+      if (await f.exists()) return f;
+    }
+    return null;
+  }
+
+  // Folder: <name>/ with text.txt and photo. Returns true if photo saved.
+  // lastError is empty when the text file was written and verified.
   Future<bool> _writeFiles(Map<String, dynamic> e) async {
-    final basePath = savePath ??
-        ((await getExternalStorageDirectory()) ??
-                await getApplicationDocumentsDirectory())
-            .path;
-    final dir = Directory('$basePath/${_safe(e['name'])}');
-    await dir.create(recursive: true);
-    final info = StringBuffer()
-      ..write('${e['name']}\r\n${(e['info'] ?? '').toString().replaceAll('\n', '\r\n')}');
-    // UTF-8 with BOM so Windows Notepad shows all characters correctly
-    await File('${dir.path}/text.txt')
-        .writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(info.toString())]);
+    lastError = '';
+    late Directory dir;
+    try {
+      if (savePath != null && !(await Permission.manageExternalStorage.isGranted)) {
+        await Permission.manageExternalStorage.request();
+      }
+      dir = await _dirFor(e);
+      lastDir = dir.path;
+      await dir.create(recursive: true);
+      final info = StringBuffer()
+        ..write('${e['name']}\r\n${(e['info'] ?? '').toString().replaceAll('\n', '\r\n')}');
+      // UTF-8 with BOM so Windows Notepad shows all characters correctly
+      final txt = File('${dir.path}/text.txt');
+      await txt.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(info.toString())], flush: true);
+      if (!await txt.exists() || await txt.length() == 0) {
+        throw Exception('text.txt not found after save');
+      }
+    } catch (err) {
+      lastError = err.toString();
+      return false;
+    }
     final img = (e['photo'] ?? '').toString();
     if (img.isEmpty) return false;
     final uri = Uri.parse((e['url'] ?? 'https://www.realtor.ca').toString()).resolve(img);
@@ -285,12 +348,20 @@ class _HomeState extends State<Home> {
       'savedAt': DateTime.now().toIso8601String(),
     };
     final photoOk = await _writeFiles(entry);
+    if (lastError.isNotEmpty) {
+      return setState(() {
+        busy = false;
+        status =
+            '❌ فایل ذخیره نشد (تو تاریخچه ثبت نشد). دسترسی فایل‌ها یا پوشه‌ی ذخیره رو چک کن.\n$lastError';
+      });
+    }
     history.insert(0, entry);
     await _saveHistory();
     ctrl.clear();
     setState(() {
       busy = false;
-      status = '✅ ذخیره شد: $name\n${info.isEmpty ? '⚠️ اطلاعات پیدا نشد\n' : ''}${photoOk ? '🖼 عکس ذخیره شد' : '⚠️ عکس دانلود نشد'}';
+      status =
+          '✅ ذخیره شد: $name\n📁 $lastDir\n${info.isEmpty ? '⚠️ اطلاعات پیدا نشد\n' : ''}${photoOk ? '🖼 عکس ذخیره شد' : '⚠️ عکس دانلود نشد'}';
     });
   }
 
@@ -394,6 +465,28 @@ class _HomeState extends State<Home> {
     }
   }
 
+  Future<void> openDetail(Map<String, dynamic> e) async {
+    final dir = await _dirFor(e);
+    final photo = await _findPhoto(dir);
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => DetailPage(
+          e: e,
+          dirPath: dir.path,
+          photo: photo,
+          onResave: () async {
+            final ok = await _writeFiles(e);
+            return lastError.isNotEmpty
+                ? '❌ $lastError'
+                : '✅ دوباره ذخیره شد: $lastDir${ok ? '' : '\n⚠️ عکس دانلود نشد'}';
+          },
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('ذخیره‌ی ریلتور'), actions: [
@@ -443,10 +536,10 @@ class _HomeState extends State<Home> {
                 children: [
                   for (final e in history)
                     ListTile(
-                      dense: true,
                       leading: const Icon(Icons.person),
                       title: Text(e['name'] ?? ''),
                       subtitle: Text((e['savedAt'] ?? '').toString().split('T').first),
+                      onTap: () => openDetail(e),
                     )
                 ],
               ),
@@ -454,4 +547,73 @@ class _HomeState extends State<Home> {
           ]),
         ),
       );
+}
+
+
+class DetailPage extends StatefulWidget {
+  final Map<String, dynamic> e;
+  final String dirPath;
+  final File? photo;
+  final Future<String> Function() onResave;
+  const DetailPage(
+      {super.key,
+      required this.e,
+      required this.dirPath,
+      required this.photo,
+      required this.onResave});
+  @override
+  State<DetailPage> createState() => _DetailPageState();
+}
+
+class _DetailPageState extends State<DetailPage> {
+  String msg = '';
+  @override
+  Widget build(BuildContext context) {
+    final text = '${widget.e['name']}\n${widget.e['info'] ?? ''}';
+    final photoUrl = (widget.e['photo'] ?? '').toString();
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.e['name'] ?? '')),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        if (widget.photo != null)
+          Center(child: Image.file(widget.photo!, height: 220))
+        else if (photoUrl.isNotEmpty)
+          Center(
+              child: Image.network(photoUrl,
+                  height: 220, errorBuilder: (_, __, ___) => const SizedBox())),
+        const SizedBox(height: 16),
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: SelectableText(text, style: const TextStyle(fontSize: 17, height: 1.6)),
+        ),
+        const SizedBox(height: 16),
+        Text('📁 ${widget.dirPath}', style: const TextStyle(fontSize: 12)),
+        const SizedBox(height: 12),
+        Row(children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: text));
+                setState(() => msg = 'کپی شد');
+              },
+              icon: const Icon(Icons.copy),
+              label: const Text('کپی'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: () async {
+                setState(() => msg = 'در حال ذخیره...');
+                final r = await widget.onResave();
+                if (mounted) setState(() => msg = r);
+              },
+              icon: const Icon(Icons.save),
+              label: const Text('ذخیره‌ی دوباره'),
+            ),
+          ),
+        ]),
+        if (msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(msg)),
+      ]),
+    );
+  }
 }
